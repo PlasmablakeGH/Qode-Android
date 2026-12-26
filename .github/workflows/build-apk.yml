@@ -139,6 +139,7 @@ jobs:
             gradle_command=(gradle --no-daemon)
           fi
 
+          cd "$PROJECT_DIR"
           printf 'Project root: %s\n' "$PROJECT_DIR"
           printf 'Gradle command: %s\n' "${gradle_command[*]}"
           "${gradle_command[@]}" --version
