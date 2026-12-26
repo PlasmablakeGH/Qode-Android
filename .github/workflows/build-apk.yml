@@ -1,4 +1,3 @@
-
 name: Build Qode APK
 
 on:
@@ -8,13 +7,26 @@ on:
       - 'Qode-Android-Project-Phone-Build.zip'
       - '.github/workflows/build-apk.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Check required archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$GITHUB_WORKSPACE/Qode-Android-Project-Phone-Build.zip"
+          if [[ ! -s "$archive" ]]; then
+            echo "::error::Required project archive is missing or empty: $archive"
+            exit 1
+          fi
+          unzip -t "$archive"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -24,32 +36,143 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: 'platforms;android-35 build-tools;35.0.0'
 
-      - name: Extract Android project
+      - name: Extract project and detect Gradle root
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip
-          mkdir extracted
-          unzip Qode-Android-Project-Phone-Build.zip -d extracted
-          PROJECT_DIR=$(find extracted -name settings.gradle -o -name settings.gradle.kts | head -n 1 | xargs dirname)
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found project: $PROJECT_DIR"
+          set -euo pipefail
+          export ARCHIVE="$GITHUB_WORKSPACE/Qode-Android-Project-Phone-Build.zip"
+          export EXTRACT_DIR="$RUNNER_TEMP/qode-android-project"
+          mkdir -p "$EXTRACT_DIR"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import stat
+          import zipfile
+
+          archive = pathlib.Path(os.environ["ARCHIVE"])
+          destination = pathlib.Path(os.environ["EXTRACT_DIR"]).resolve()
+          total_size = 0
+
+          with zipfile.ZipFile(archive) as project_zip:
+              members = project_zip.infolist()
+              seen = set()
+              for member in members:
+                  name = member.filename
+                  path = pathlib.PurePosixPath(name)
+                  mode = member.external_attr >> 16
+                  if (
+                      not name
+                      or name.startswith("/")
+                      or "\\" in name
+                      or "\x00" in name
+                      or path.is_absolute()
+                      or ".." in path.parts
+                      or stat.S_ISLNK(mode)
+                      or name in seen
+                  ):
+                      raise SystemExit(f"Unsafe or duplicate ZIP entry: {name!r}")
+                  seen.add(name)
+                  total_size += member.file_size
+              if total_size > 1_000_000_000:
+                  raise SystemExit("ZIP expands to more than 1 GB; refusing extraction")
+
+              project_zip.extractall(destination)
+
+          settings_files = [
+              candidate
+              for pattern in ("settings.gradle", "settings.gradle.kts")
+              for candidate in destination.rglob(pattern)
+              if candidate.is_file()
+          ]
+          roots = sorted({candidate.parent.resolve() for candidate in settings_files})
+          if not roots:
+              raise SystemExit(
+                  "No Android project root found: archive contains neither "
+                  "settings.gradle nor settings.gradle.kts"
+              )
+          if len(roots) != 1:
+              formatted = "\n".join(f"  - {root}" for root in roots)
+              raise SystemExit(
+                  "Multiple Gradle project roots found; expected exactly one:\n"
+                  + formatted
+              )
+
+          project_root = roots[0]
+          print(f"Detected project root: {project_root}")
+          print(f"Settings file(s): {', '.join(p.name for p in settings_files)}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"PROJECT_DIR={project_root}\n")
+          PY
+          echo "Archive extracted to: $EXTRACT_DIR"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Build debug APK
+        id: build
+        shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug
-          else
-            gradle assembleDebug
+          set -euo pipefail
+          if [[ ! -f "$PROJECT_DIR/build.gradle" && ! -f "$PROJECT_DIR/build.gradle.kts" ]]; then
+            echo "::error::Gradle root build file is missing from $PROJECT_DIR"
+            exit 1
           fi
+          if [[ -f "$PROJECT_DIR/gradlew" ]]; then
+            if [[ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" || ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties" ]]; then
+              echo "::error::Gradle wrapper is incomplete: gradlew requires gradle/wrapper/gradle-wrapper.jar and gradle-wrapper.properties"
+              exit 1
+            fi
+            chmod +x "$PROJECT_DIR/gradlew"
+            gradle_command=("$PROJECT_DIR/gradlew" --no-daemon)
+          else
+            if ! command -v gradle >/dev/null 2>&1; then
+              echo "::error::Project has no Gradle wrapper and no Gradle installation is available"
+              exit 1
+            fi
+            gradle_command=(gradle --no-daemon)
+          fi
+
+          printf 'Project root: %s\n' "$PROJECT_DIR"
+          printf 'Gradle command: %s\n' "${gradle_command[*]}"
+          "${gradle_command[@]}" --version
+          "${gradle_command[@]}" assembleDebug
+
+          mapfile -t apk_files < <(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*' -name '*.apk' -size +0c | sort)
+          if (( ${#apk_files[@]} == 0 )); then
+            echo "::error::assembleDebug completed but produced no non-empty APK under $PROJECT_DIR"
+            exit 1
+          fi
+
+          {
+            echo 'apk_paths<<EOF'
+            printf '%s\n' "${apk_files[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '## Qode Android debug build'
+            echo
+            echo "- Project root: \`$PROJECT_DIR\`"
+            echo "- Gradle command: \`${gradle_command[*]}\`"
+            echo "- Build task: \`assembleDebug\`"
+            echo "- Java: \`$(java -version 2>&1 | head -n 1)\`"
+            echo
+            echo '| APK path | Size |'
+            echo '| --- | ---: |'
+            for apk in "${apk_files[@]}"; do
+              printf '| `%s` | %s bytes |\n' "$apk" "$(stat -c '%s' "$apk")"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Qode-Android-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.build.outputs.apk_paths }}
+          if-no-files-found: error
